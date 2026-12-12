@@ -1,6 +1,6 @@
 # Galaxy Roulette
 
-**Version 2.1.0** · Windows 10/11 · needs GOG Galaxy 2.0
+**Version 2.2.0** · Windows 10/11 · needs GOG Galaxy 2.0
 
 Can't decide what to play? Galaxy Roulette sits in the tray and docks a small panel inside
 GOG Galaxy's window whenever you open Galaxy. Press **Spin**, watch the covers slow down onto a
@@ -23,7 +23,8 @@ It's a separate app. It never changes Galaxy (see [What it doesn't do](#what-it-
    the exe is. If you move the exe later, the entry follows it the next time the app starts. Don't
    want that? Right-click the tray icon and untick **Start with Windows**; it stays off.
 
-To upgrade: **Quit** from the tray menu, replace the exe, run it again.
+To upgrade: **Quit** from the tray menu, replace the exe, run it again. If there's no tray icon
+(it's dormant because Galaxy is closed), run the exe once to bring the icon back, then Quit.
 
 ## How it behaves
 
@@ -78,9 +79,11 @@ Show 🎲 button on Galaxy, Start with Windows, Open log, Quit. Launching the ex
 running shows the panel instead of starting a second copy. If Galaxy is closed, Spin now opens
 Galaxy and spins once its window appears.
 
-**When you quit Galaxy** (fully, not just to its tray icon), Galaxy Roulette quits too, about
-30 seconds later; the wait lets Galaxy restart itself for an update without taking the app down.
-It's back the next time Windows starts, or run the exe again.
+**When you quit Galaxy** (fully, not just to its tray icon), Galaxy Roulette hides its tray icon,
+drops its windows and cached covers, and goes dormant about 30 seconds later; the wait lets Galaxy
+restart itself for an update without interrupting it. Opening Galaxy again in the same session
+wakes it back up and brings the panel and tray icon straight back. Use **Quit** in the tray menu
+if you want it stopped completely until the next Windows start or a manual launch.
 
 ## What it doesn't do
 

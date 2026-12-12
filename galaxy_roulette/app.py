@@ -8,6 +8,7 @@ restoring brings it back. Hiding Galaxy to the tray (or quitting it) re-arms the
 from __future__ import annotations
 
 import ctypes
+import gc
 import logging
 import os
 import subprocess
@@ -15,8 +16,8 @@ import sys
 import threading
 from ctypes import wintypes as wt
 
-from PySide6.QtCore import (QAbstractNativeEventFilter, QEasingCurve, QObject, QSettings, QTimer,
-                            QVariantAnimation, Signal)
+from PySide6.QtCore import (QAbstractNativeEventFilter, QEasingCurve, QObject, QSettings,
+                            QThreadPool, QTimer, QVariantAnimation, Signal)
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QWidget
 
@@ -93,26 +94,30 @@ class IpcWindow(QObject):
 
 
 class Companion(QObject):
-    message = Signal(str)  # emitted from any thread; shown on the GUI thread
-    galaxy_quit = Signal()  # Galaxy was running and has now been closed for good
+    message = Signal(str)       # emitted from any thread; shown on the GUI thread
+    dormant_changed = Signal(bool)  # True when Galaxy quit for good (hide tray), False on wake
 
-    def __init__(self, tray_notify):
+    def __init__(self, tray_notify, qss: str = "", *, settings: QSettings | None = None,
+                 ipc=None, watcher=None):
         super().__init__()
         self._tray_notify = tray_notify
+        self._qss = qss
         self.message.connect(self._show_message)  # queued when emitted off the GUI thread
         self.notify = self.message.emit
-        self.settings = QSettings("GalaxyRoulette", "GalaxyRoulette")
-        self.images = Images()
-        self.popup = Popup(self.images)
-        self.dice = DiceButton()
-        self.ipc = IpcWindow()
-        self.watcher = gw.GalaxyWatcher()
+        self.settings = settings if settings is not None else QSettings("GalaxyRoulette",
+                                                                        "GalaxyRoulette")
+        self.images: Images | None = None
+        self.popup: Popup | None = None
+        self.dice: DiceButton | None = None
+        self.ipc = ipc if ipc is not None else IpcWindow()
+        self.watcher = watcher if watcher is not None else gw.GalaxyWatcher()
+        self.dormant = False       # waiting quietly for Galaxy to reopen (no tray, no UI, no images)
         self.armed = True          # the next time Galaxy's window opens, pop up
         self.mode = "none"         # what this Galaxy session shows: none | popup | dice
         self.pending_spin = False  # Spin now while Galaxy was closed: spin once it opens
         self.pending_open = False  # waiting for a fullscreen app to leave the front
         self.wait_fullscreen = QTimer(self, interval=1000, timeout=self._retry_open)
-        self.seen_galaxy = False  # we only follow Galaxy out after it has been running
+        self.seen_galaxy = False  # we only go dormant after Galaxy has been running
         self.quit_timer = QTimer(self, singleShot=True, interval=QUIT_GRACE_MS,
                                  timeout=self._galaxy_gone_for_good)
         self.fade = QVariantAnimation(self, startValue=0.0, endValue=1.0)
@@ -120,17 +125,80 @@ class Companion(QObject):
         self.fade.finished.connect(self._fade_done)
         self.fading_out = False
 
+        self._build_ui()
+        self.ipc.show_requested.connect(lambda: self.spin_now(spin=False))
+        self.ipc.hotkey.connect(lambda: self.spin_now(spin=True))
+        self.watcher.state_changed.connect(self._galaxy_state)
+        self.watcher.moved.connect(self._galaxy_moved)
+        self.watcher.foreground.connect(self._foreground)
+
+    def _build_ui(self) -> None:
+        self.images = Images()
+        self.popup = Popup(self.images)
+        if self._qss:
+            self.popup.setStyleSheet(self._qss)
+        self.dice = DiceButton()
         for w in (self.popup, self.dice):
             w.redock = lambda w=w: self._dock(w)
         self.popup.collapse_requested.connect(self.collapse)
         self.popup.filter_changed.connect(self._save_filter)
         self.popup.skip_recent_changed.connect(lambda on: self.settings.setValue("skip_recent", on))
         self.dice.clicked.connect(lambda: self.open_popup())
-        self.ipc.show_requested.connect(lambda: self.spin_now(spin=False))
-        self.ipc.hotkey.connect(lambda: self.spin_now(spin=True))
-        self.watcher.state_changed.connect(self._galaxy_state)
-        self.watcher.moved.connect(self._galaxy_moved)
-        self.watcher.foreground.connect(self._foreground)
+
+    def _teardown_ui(self) -> None:
+        self.fade.stop()
+        self.fading_out = False
+        if self.popup is not None:
+            self.popup.cancel()
+            self.popup.idle_timer.stop()
+            self.popup.art_anim.stop()
+        if self.dice is not None:
+            self.dice.anim.stop()
+        for w in (self.popup, self.dice):
+            if w is not None:
+                w.hide()
+                w.attach(0)
+                w.redock = lambda: None
+                w.close()
+                w.deleteLater()
+        self.popup = None
+        self.dice = None
+        if self.images is not None:
+            QThreadPool.globalInstance().clear()
+            try:
+                self.images.signals.done.disconnect(self.images._done)
+            except (RuntimeError, TypeError):
+                pass
+            self.images.images.clear()
+            self.images.deleteLater()
+            self.images = None
+
+    def _enter_dormant(self) -> None:
+        if self.dormant:
+            return
+        log.info("Galaxy quit: going dormant until Galaxy reopens")
+        self.dormant = True
+        self.quit_timer.stop()
+        self.wait_fullscreen.stop()
+        self.pending_open = self.pending_spin = False
+        self.seen_galaxy = False
+        self.armed, self.mode = True, "none"
+        self.ipc.set_hotkey(False)
+        self._teardown_ui()
+        self.watcher.set_dormant(True)
+        self.dormant_changed.emit(True)
+        gc.collect()
+        gw.trim_working_set()
+
+    def _wake(self, reason: str) -> None:
+        if not self.dormant:
+            return
+        log.info("%s: waking up", reason)
+        self.dormant = False
+        self.armed, self.mode = True, "none"
+        self._build_ui()
+        self.watcher.set_dormant(False)
+        self.dormant_changed.emit(False)
 
     def _show_message(self, text: str) -> None:
         self._tray_notify(text)
@@ -148,7 +216,7 @@ class Companion(QObject):
 
     def set_show_dice(self, on: bool) -> None:
         self.settings.setValue("show_dice", on)
-        if self.mode == "dice" and self.watcher.state == "shown":
+        if not self.dormant and self.dice is not None and self.mode == "dice" and self.watcher.state == "shown":
             self._show_dice() if on else self.dice.hide()
 
     # Galaxy's window
@@ -157,9 +225,13 @@ class Companion(QObject):
 
     def _galaxy_state(self, state: str) -> None:
         if state == "gone":
+            if self.dormant:
+                return
             if self.seen_galaxy:
                 self.quit_timer.start()
         else:
+            if self.dormant:
+                self._wake("Galaxy reopened")
             self.seen_galaxy = True
             self.quit_timer.stop()
         if state == "shown":
@@ -196,8 +268,10 @@ class Companion(QObject):
         self._foreground(int(gw.user32.GetForegroundWindow() or 0))
 
     def _galaxy_moved(self) -> None:
+        if self.dormant:
+            return
         for w in (self.popup, self.dice):
-            if w.isVisible():
+            if w is not None and w.isVisible():
                 self._dock(w)
 
     def _dock(self, w, slide: float = 0.0) -> None:
@@ -206,6 +280,8 @@ class Companion(QObject):
 
     def _restore(self) -> None:
         """Galaxy restored (or reopened without popping up): show what this session showed."""
+        if self.popup is None or self.dice is None:
+            return
         if self.mode == "popup":
             self._dock(self.popup)
             self.popup.setWindowOpacity(1)
@@ -214,6 +290,8 @@ class Companion(QObject):
             self._show_dice()
 
     def _show_dice(self) -> None:
+        if self.dice is None:
+            return
         if self.setting("show_dice", True):
             self._dock(self.dice)
             self.dice.show()
@@ -221,6 +299,9 @@ class Companion(QObject):
             self.dice.hide()
 
     def _foreground(self, hwnd: int) -> None:
+        if self.dormant or self.popup is None or self.dice is None:
+            self.ipc.set_hotkey(False)
+            return
         front = bool(hwnd) and (gw.pid_of(hwnd) == self.watcher.pid
                                 or hwnd in (self.popup.hwnd, self.dice.hwnd)
                                 or gw.pid_of(hwnd) == os.getpid())
@@ -247,7 +328,7 @@ class Companion(QObject):
     def open_popup(self, spin: bool = False) -> None:
         """Reload the library (Galaxy may have just synced), then fade and slide the popup in."""
         self.pending_spin = False
-        if self.watcher.state != "shown":
+        if self.dormant or self.popup is None or self.dice is None or self.watcher.state != "shown":
             return
         self.pending_open = False  # opened by hand while a fullscreen app held it back
         self.wait_fullscreen.stop()
@@ -286,6 +367,8 @@ class Companion(QObject):
 
     def collapse(self) -> None:
         """Popup -> 🎲 button, for the rest of this Galaxy session."""
+        if self.dormant or self.popup is None:
+            return
         self.mode = "dice"
         self.popup.cancel()  # nothing may launch once it's been dismissed
         if self.popup.isVisible() and animations_enabled():
@@ -303,11 +386,15 @@ class Companion(QObject):
         self.fade.start()
 
     def _fade_step(self, v) -> None:
+        if self.popup is None:
+            return
         v = float(v)
         self.popup.setWindowOpacity(v)
         self._dock(self.popup, (1 - v) * SLIDE_DIP)
 
     def _fade_done(self, force: bool = False) -> None:
+        if self.popup is None:
+            return
         if force or self.fading_out:
             self.fading_out = False
             self.popup.hide()
@@ -318,6 +405,9 @@ class Companion(QObject):
 
     # Spin now (tray), the hotkey, and a second launch
     def spin_now(self, spin: bool) -> None:
+        if self.dormant:
+            self._wake("manual launch")
+            self.watcher.sync()
         if self.watcher.state == "shown":
             self.open_popup(spin=spin)
             return
@@ -336,15 +426,20 @@ class Companion(QObject):
                          creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
 
     def _galaxy_gone_for_good(self) -> None:
-        if self.watcher.state == "gone":
-            log.info("Galaxy quit: quitting too")
-            self.galaxy_quit.emit()
+        if self.seen_galaxy and self.watcher.state == "gone" and not self.dormant:
+            self._enter_dormant()
 
     def stop(self) -> None:
         self.quit_timer.stop()
+        self.wait_fullscreen.stop()
+        self.fade.stop()
         self.ipc.set_hotkey(False)
         self.watcher.stop()
-        self.images.shutdown()
+        if self.images is not None:
+            self.images.shutdown()
+        else:
+            Images.closing = True
+            QThreadPool.globalInstance().clear()
 
 
 def run(argv: list[str]) -> int:
@@ -367,10 +462,11 @@ def run(argv: list[str]) -> int:
 
     def notify(text: str) -> None:
         tray = holder.get("tray")
-        if tray is not None:
+        if tray is not None and tray.isVisible():
             tray.showMessage("Galaxy Roulette", text, QSystemTrayIcon.MessageIcon.Warning)
 
-    companion = Companion(notify)
+    # the panel only: the tray menu and tooltips keep Windows' own (light or dark) look
+    companion = Companion(notify, qss=theme.qss(family))
     # Start with Windows is on by default: set once on the exe's first run, so unticking it sticks
     if getattr(sys, "frozen", False) and not companion.setting("startup_default_applied", False):
         try:
@@ -379,8 +475,6 @@ def run(argv: list[str]) -> int:
             log.info("Start with Windows turned on (first run)")
         except OSError:
             log.exception("couldn't turn on Start with Windows")
-    # the panel only: the tray menu and tooltips keep Windows' own (light or dark) look
-    companion.popup.setStyleSheet(theme.qss(family))
     tray = Tray(companion.setting("popup_on_open", True), companion.setting("show_dice", True))
     holder["tray"] = tray
 
@@ -397,12 +491,19 @@ def run(argv: list[str]) -> int:
         tray.hide()
         app.quit()
 
+    def on_dormant(dormant: bool) -> None:
+        if dormant:
+            tray.hide()
+        else:
+            tray.sync_startup()
+            tray.show()
+
     tray.spin_requested.connect(lambda: companion.spin_now(spin=True))
     tray.popup_on_open_toggled.connect(companion.set_popup_on_open)
     tray.dice_toggled.connect(companion.set_show_dice)
     tray.open_log.connect(lambda: os.startfile(APP_DIR / "roulette.log"))  # type: ignore[attr-defined]
     tray.quit_requested.connect(quit_app)
-    companion.galaxy_quit.connect(quit_app)
+    companion.dormant_changed.connect(on_dormant)
     try:
         refresh_startup_path()
     except OSError:

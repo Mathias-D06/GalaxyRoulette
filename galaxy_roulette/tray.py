@@ -147,13 +147,16 @@ class Tray(QSystemTrayIcon):
         self.activated.connect(lambda reason: self.spin_requested.emit()
                                if reason == QSystemTrayIcon.ActivationReason.Trigger else None)
 
+    def sync_startup(self) -> None:
+        self.startup_action.blockSignals(True)
+        self.startup_action.setChecked(starts_with_windows() is not None)
+        self.startup_action.blockSignals(False)
+
     def _startup(self, enabled: bool) -> None:
         try:
             set_starts_with_windows(enabled)
         except OSError as e:
             log.exception("Start with Windows")
-            self.startup_action.blockSignals(True)
-            self.startup_action.setChecked(starts_with_windows() is not None)
-            self.startup_action.blockSignals(False)
+            self.sync_startup()
             self.showMessage("Galaxy Roulette", f"Couldn't change Start with Windows: {e}",
                              QSystemTrayIcon.MessageIcon.Warning)

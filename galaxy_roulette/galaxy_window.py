@@ -17,7 +17,7 @@ import os
 import re
 from ctypes import wintypes as wt
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 
 log = logging.getLogger(__name__)
 
@@ -52,6 +52,10 @@ kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
 kernel32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR,
                                                 ctypes.POINTER(wt.DWORD)]
 kernel32.CloseHandle.argtypes = [wt.HANDLE]
+kernel32.GetCurrentProcess.argtypes = []
+kernel32.GetCurrentProcess.restype = wt.HANDLE
+kernel32.SetProcessWorkingSetSize.argtypes = [wt.HANDLE, ctypes.c_size_t, ctypes.c_size_t]
+kernel32.SetProcessWorkingSetSize.restype = wt.BOOL
 shell32.SHQueryUserNotificationState.argtypes = [ctypes.POINTER(ctypes.c_int)]
 
 WinEventProc = ctypes.WINFUNCTYPE(None, wt.HANDLE, wt.DWORD, wt.HWND, wt.LONG, wt.LONG,
@@ -77,6 +81,20 @@ GALAXY_EXE = "galaxyclient.exe"
 MAIN_CLASS = re.compile(r"^Qt\d+QWindowIcon$")  # "Qt672QWindowIcon": the number is Qt's version
 MAIN_TITLE = "GOG GALAXY"
 SHELL_CLASSES = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"}
+ACTIVE_POLL_MS = 2000
+DORMANT_POLL_MS = 15_000  # slow fallback while dormant; foreground hook wakes immediately
+_ACTIVE_HOOKS = (
+    # foreground: our own panel coming to the front counts too (hotkey)
+    (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT),
+    (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND,
+     WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS),
+    (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+     WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS),
+)
+_DORMANT_HOOKS = (
+    (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+     WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS),
+)
 
 
 # ---------- small helpers ----------
@@ -213,6 +231,12 @@ def move(hwnd: int, x: int, y: int) -> None:
     user32.SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
 
 
+def trim_working_set() -> None:
+    """Ask Windows to trim unused pages from this process's working set while dormant."""
+    kernel32.SetProcessWorkingSetSize(kernel32.GetCurrentProcess(),
+                                      ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+
+
 # ---------- the watcher ----------
 
 class GalaxyWatcher(QObject):
@@ -229,33 +253,86 @@ class GalaxyWatcher(QObject):
         self.hwnd = 0
         self.pid = 0
         self.state = "gone"
+        self._dormant = False
+        self._stopped = False
         self._proc = WinEventProc(self._on_event)  # keep a reference: Windows calls into it
-        # out-of-context hooks arrive through this thread's message loop, i.e. Qt's
-        self._hooks = [user32.SetWinEventHook(lo, hi, None, self._proc, 0, 0, flags)
-                       for lo, hi, flags in (
-                           # foreground: our own panel coming to the front counts too (hotkey)
-                           (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT),
-                           (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND,
-                            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS),
-                           (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
-                            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS))]
-        if not all(self._hooks):
-            raise OSError(f"SetWinEventHook failed: {ctypes.get_last_error()}")
+        self._hooks: list = []
         self._location_hook = None
         self._candidate = 0
         self._soon = QTimer(self, singleShot=True, interval=0, timeout=self.sync)
-        self.poll = QTimer(self, interval=2000, timeout=self.sync)  # fallback for missed events
+        self.poll = QTimer(self, interval=ACTIVE_POLL_MS, timeout=self.sync)  # fallback for missed events
+        # out-of-context hooks arrive through this thread's message loop, i.e. Qt's
+        if not self._install_hooks(dormant=False):
+            err = ctypes.get_last_error()
+            self._unhook_all()
+            raise OSError(f"SetWinEventHook failed: {err}")
         self.poll.start()
 
-    def stop(self) -> None:
-        self.poll.stop()
+    @property
+    def dormant(self) -> bool:
+        return self._dormant
+
+    def _unhook_all(self) -> None:
         for h in self._hooks + ([self._location_hook] if self._location_hook else []):
             user32.UnhookWinEvent(h)
         self._hooks, self._location_hook = [], None
 
+    def _install_hooks(self, dormant: bool) -> bool:
+        self._unhook_all()
+        specs = _DORMANT_HOOKS if dormant else _ACTIVE_HOOKS
+        handles = [user32.SetWinEventHook(lo, hi, None, self._proc, 0, 0, flags)
+                   for lo, hi, flags in specs]
+        self._hooks = [h for h in handles if h]
+        return len(self._hooks) == len(specs)
+
+    def _hook_location(self, pid: int) -> None:
+        if self._location_hook:
+            user32.UnhookWinEvent(self._location_hook)
+            self._location_hook = None
+        if pid:
+            self._location_hook = user32.SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None, self._proc,
+                pid, 0, WINEVENT_OUTOFCONTEXT)
+
+    def set_dormant(self, dormant: bool) -> None:
+        """Switch between full window-tracking hooks and a minimal foreground hook + slow poll."""
+        if dormant == self._dormant:
+            return
+        self._dormant = dormant
+        if self._stopped:
+            return
+        if dormant:
+            self._soon.stop()
+            self.hwnd = self.pid = self._candidate = 0
+            if not self._install_hooks(dormant=True):
+                log.warning("SetWinEventHook (dormant) failed: %d", ctypes.get_last_error())
+            self.poll.setTimerType(Qt.TimerType.VeryCoarseTimer)
+            self.poll.setInterval(DORMANT_POLL_MS)
+            self.poll.start()
+        else:
+            if not self._install_hooks(dormant=False):
+                log.warning("SetWinEventHook (active) failed: %d", ctypes.get_last_error())
+            if self.pid:
+                self._hook_location(self.pid)
+            self.poll.setTimerType(Qt.TimerType.CoarseTimer)
+            self.poll.setInterval(ACTIVE_POLL_MS)
+            self.poll.start()
+
+    def stop(self) -> None:
+        self._stopped = True
+        self._soon.stop()
+        self.poll.stop()
+        self._unhook_all()
+
     def _on_event(self, _hook, event, hwnd, id_object, id_child, _thread, _time):
         if not hwnd or id_object != 0 or id_child != 0:
             return  # whole windows only, not carets, cursors or child objects
+        if self._dormant:
+            if (event == EVENT_SYSTEM_FOREGROUND and user32.GetAncestor(hwnd, GA_ROOT) == hwnd
+                    and _is_main_candidate(hwnd) and exe_name(hwnd) == GALAXY_EXE):
+                self._candidate = int(hwnd)
+                self._soon.start()
+            return
         if event == EVENT_OBJECT_LOCATIONCHANGE:
             if hwnd == self.hwnd:
                 self.moved.emit()
@@ -271,6 +348,8 @@ class GalaxyWatcher(QObject):
             self._soon.start()
 
     def sync(self) -> None:
+        if self._stopped:
+            return
         h = self.hwnd
         valid = bool(h and user32.IsWindow(h) and pid_of(h) == self.pid)
         if self._candidate or not valid or _text(h, user32.GetWindowTextW) != MAIN_TITLE:
@@ -298,11 +377,8 @@ class GalaxyWatcher(QObject):
         self.hwnd = h
         pid = pid_of(h) if h else 0
         if pid != self.pid:
-            if self._location_hook:
-                user32.UnhookWinEvent(self._location_hook)
-                self._location_hook = None
-            if pid:
-                self._location_hook = user32.SetWinEventHook(
-                    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None, self._proc,
-                    pid, 0, WINEVENT_OUTOFCONTEXT)
+            if self._dormant:
+                self._hook_location(0)
+            else:
+                self._hook_location(pid)
             self.pid = pid
