@@ -20,7 +20,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
-DEFAULT_STORAGE = Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "GOG.com" / "Galaxy" / "storage"
+MINE = "(:user IS NULL OR userId = :user)"  # this account's rows (all rows if the account is unknown)
+GALAXY_DATA = Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "GOG.com" / "Galaxy"
+DEFAULT_STORAGE = GALAXY_DATA / "storage"
 DB_NAME = "galaxy-2.0.db"
 
 # Platforms whose games can't run on a PC, so whole-library mode leaves them out.
@@ -110,20 +112,47 @@ def _copy_db(storage: Path) -> Path:
     return tmp / DB_NAME
 
 
-def _rows(con: sqlite3.Connection, sql: str, args: tuple = ()) -> list[tuple]:
+def galaxy_storage() -> Path:
+    """Where this PC's Galaxy keeps its database: config.json's storagePath, else the default."""
+    try:
+        path = json.loads((GALAXY_DATA / "config.json").read_text(encoding="utf-8")).get("storagePath")
+        if path and (Path(path) / DB_NAME).exists():
+            return Path(path)
+    except (OSError, ValueError, AttributeError):
+        pass
+    return DEFAULT_STORAGE
+
+
+def current_user(con: sqlite3.Connection) -> int | None:
+    """The account signed into Galaxy on this PC. Galaxy can keep rows for every account that
+    has signed in here, and nothing names the current one, so: whoever used the client last
+    (UserRecentClientLanguages.lastUsed, touched every session), else whose library synced last,
+    else the only user. None (no filtering) if none of that is there."""
+    for sql in ("SELECT userId FROM UserRecentClientLanguages ORDER BY lastUsed DESC LIMIT 1",
+                "SELECT userId FROM GamePieceCacheUpdateDates ORDER BY updateDate DESC LIMIT 1",
+                "SELECT id FROM Users"):
+        rows = _rows(con, sql)
+        if len(rows) == 1 and rows[0][0] is not None:
+            return int(rows[0][0])
+    return None
+
+
+def _rows(con: sqlite3.Connection, sql: str, args: tuple | dict = ()) -> list[tuple]:
     try:
         return con.execute(sql, args).fetchall()
     except sqlite3.Error:
         return []
 
 
-def _pieces(con: sqlite3.Connection, piece_type: str) -> dict[str, dict]:
-    """releaseKey -> parsed JSON value for one GamePieces type ("title", "originalImages"...)."""
+def _pieces(con: sqlite3.Connection, piece_type: str, user: int | None) -> dict[str, dict]:
+    """releaseKey -> parsed JSON value for one GamePieces type ("title", "originalImages"...).
+    Shared rows (no userId) and this user's rows; the user's own come last, so they win."""
     out: dict[str, dict] = {}
     for key, value in _rows(con, """
             SELECT gp.releaseKey, gp.value FROM GamePieces gp
             JOIN GamePieceTypes t ON t.id = gp.gamePieceTypeId
-            WHERE t.type = ?""", (piece_type,)):
+            WHERE t.type = :type AND (gp.userId IS NULL OR :user IS NULL OR gp.userId = :user)
+            ORDER BY gp.userId IS NOT NULL""", {"type": piece_type, "user": user}):
         try:
             parsed = json.loads(value) if value else None
         except (TypeError, ValueError):
@@ -133,7 +162,7 @@ def _pieces(con: sqlite3.Connection, piece_type: str) -> dict[str, dict]:
     return out
 
 
-def _installed_keys(con: sqlite3.Connection, check_paths: bool) -> set[str]:
+def _installed_keys(con: sqlite3.Connection, check_paths: bool, user: int | None) -> set[str]:
     keys = {f"gog_{pid}" for (pid,) in _rows(con, "SELECT productId FROM InstalledBaseProducts")}
     keys |= {f"{name}_{pid}" for name, pid in _rows(con, """
             SELECT p.name, i.productId FROM InstalledExternalProducts i
@@ -143,36 +172,40 @@ def _installed_keys(con: sqlite3.Connection, check_paths: bool) -> set[str]:
     for key, exe in _rows(con, """
             SELECT pt.gameReleaseKey, lp.executablePath FROM PlayTasks pt
             JOIN PlayTaskLaunchParameters lp ON lp.playTaskId = pt.id
-            WHERE pt.gameReleaseKey LIKE 'generic_%' AND pt.isPrimary = 1"""):
+            WHERE pt.gameReleaseKey LIKE 'generic_%' AND pt.isPrimary = 1
+              AND (pt.userId IS NULL OR :user IS NULL OR pt.userId = :user)""", {"user": user}):
         if exe and (not check_paths or os.path.exists(exe)):
             keys.add(key)
     return keys
 
 
-def load_games(storage: Path = DEFAULT_STORAGE, check_paths: bool = True) -> list[Game]:
+def load_games(storage: Path | None = None, check_paths: bool = True) -> list[Game]:
     """Every visible, non-DLC game in the signed-in user's Galaxy library."""
+    storage = storage or galaxy_storage()
     db = _copy_db(storage)
     try:
         con = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)  # as_uri: %-encodes the path
         try:
-            library = {k for (k,) in _rows(con, "SELECT releaseKey FROM LibraryReleases")}
+            me = {"user": current_user(con)}
+            library = {k for (k,) in _rows(con, f"SELECT releaseKey FROM LibraryReleases WHERE {MINE}", me)}
             if not library:
                 raise LibraryError(
                     "Your GOG Galaxy library is empty on this PC.\n"
                     "Open Galaxy, sign in and let it sync, then try again.")
             hidden = {k for (k,) in _rows(con,
-                      "SELECT releaseKey FROM UserReleaseProperties WHERE isHidden = 1")}
+                      f"SELECT releaseKey FROM UserReleaseProperties WHERE isHidden = 1 AND {MINE}", me)}
             dlc = {k for (k,) in _rows(con,
                    "SELECT releaseKey FROM ReleaseProperties WHERE isDlc = 1")}
-            installed = _installed_keys(con, check_paths)
-            titles = _pieces(con, "title")
-            original_titles = _pieces(con, "originalTitle")
-            images = _pieces(con, "originalImages")
+            installed = _installed_keys(con, check_paths, me["user"])  # this PC's installs
+            titles = _pieces(con, "title", me["user"])
+            original_titles = _pieces(con, "originalTitle", me["user"])
+            images = _pieces(con, "originalImages", me["user"])
             minutes: dict[str, int] = {}
-            for key, m in _rows(con, "SELECT releaseKey, minutesInGame FROM GameTimes"):
+            for key, m in _rows(con, f"SELECT releaseKey, minutesInGame FROM GameTimes WHERE {MINE}", me):
                 minutes[key] = max(minutes.get(key, 0), m or 0)
             last_played: dict[str, datetime] = {}
-            for key, when in _rows(con, "SELECT gameReleaseKey, lastPlayedDate FROM LastPlayedDates"):
+            for key, when in _rows(con, "SELECT gameReleaseKey, lastPlayedDate FROM LastPlayedDates "
+                                        f"WHERE {MINE}", me):
                 try:
                     stamp = datetime.fromisoformat(str(when))
                 except (TypeError, ValueError):
@@ -180,9 +213,9 @@ def load_games(storage: Path = DEFAULT_STORAGE, check_paths: bool = True) -> lis
                 if stamp.tzinfo is not None:  # compare everything as local, naive time
                     stamp = stamp.astimezone().replace(tzinfo=None)
                 last_played[key] = max(last_played.get(key, stamp), stamp)
-            achievements = _pieces(con, "myAchievementsCount")  # {"all": 111, "unlocked": 18}
+            achievements = _pieces(con, "myAchievementsCount", me["user"])  # {"all": 111, "unlocked": 18}
             tags: dict[str, set[str]] = defaultdict(set)
-            for key, tag in _rows(con, "SELECT releaseKey, tag FROM UserReleaseTags"):
+            for key, tag in _rows(con, f"SELECT releaseKey, tag FROM UserReleaseTags WHERE {MINE}", me):
                 if tag:
                     tags[key].add(str(tag))
             # Galaxy's own image cache: webcache\<userId>\<platform>\<id>\<file>. Read-only.
@@ -191,7 +224,8 @@ def load_games(storage: Path = DEFAULT_STORAGE, check_paths: bool = True) -> lis
             for key, user, kind, name in _rows(con, """
                     SELECT w.releaseKey, w.userId, t.type, r.filename FROM WebCache w
                     JOIN WebCacheResources r ON r.webCacheId = w.id
-                    JOIN WebCacheResourceTypes t ON t.id = r.webCacheResourceTypeId"""):
+                    JOIN WebCacheResourceTypes t ON t.id = r.webCacheResourceTypeId
+                    WHERE (:user IS NULL OR w.userId = :user)""", me):
                 platform, _, ident = str(key).partition("_")
                 if ident and name:
                     cached[(key, kind)] = webcache / str(user) / platform / ident / name

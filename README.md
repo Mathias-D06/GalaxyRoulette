@@ -11,7 +11,10 @@ It's a separate app. It never changes Galaxy (see [What it doesn't do](#what-it-
 ## Install
 
 1. Put `GalaxyRoulette.exe` in `%LOCALAPPDATA%\Programs\GalaxyRoulette\` (create the folder).
-   The same exe works on every PC: each one reads its own Galaxy library.
+   The same exe works on every PC: each one reads its own Galaxy library, for the GOG account
+   signed into Galaxy there. If several accounts have signed into Galaxy on one PC, it reads the
+   one that used Galaxy last. It also follows Galaxy's own `config.json` if the database was
+   moved from `C:\ProgramData\GOG.com\Galaxy\storage`.
 2. Run it. The exe isn't signed, so SmartScreen may warn: choose **More info → Run anyway**.
 3. Find the purple dice icon in the tray. Windows 11 puts new icons in the hidden overflow (the
    **^** arrow); drag it onto the taskbar to keep it visible.

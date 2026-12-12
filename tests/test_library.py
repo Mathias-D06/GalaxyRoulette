@@ -172,6 +172,52 @@ def test_timezone_aware_dates_and_odd_piece_rows(storage):
     assert by_key["steam_2"].last_played_text()
 
 
+OTHER = 77
+
+
+def add_second_account(storage, me_last=True):
+    """Another GOG account that signed into Galaxy on the same PC earlier (or later)."""
+    con = sqlite3.connect(storage / lib.DB_NAME)
+    con.executescript("""
+        CREATE TABLE Users (id INTEGER PRIMARY KEY);
+        CREATE TABLE UserRecentClientLanguages (languageId INTEGER, userId INTEGER, lastUsed TEXT);""")
+    con.executemany("INSERT INTO Users VALUES (?)", [(USER,), (OTHER,)])
+    mine, theirs = ("2026-12-12 21:30:08", "2026-11-01 10:00:00") if me_last else \
+        ("2026-11-01 10:00:00", "2026-12-12 21:30:08")
+    con.executemany("INSERT INTO UserRecentClientLanguages VALUES (16, ?, ?)",
+                    [(USER, mine), (OTHER, theirs)])
+    # their own game, their tag, their playtime and title edit on a game we both own
+    con.execute("INSERT INTO LibraryReleases (userId, releaseKey) VALUES (?, 'steam_99')", (OTHER,))
+    con.execute("INSERT INTO ReleaseProperties VALUES ('steam_99', 0, 1, NULL)")
+    con.execute("INSERT INTO GamePieces VALUES ('steam_99', 2, NULL, ?, 1)",
+                (json.dumps({"title": "Their Game"}),))
+    con.execute("INSERT INTO LibraryReleases (userId, releaseKey) VALUES (?, 'gog_1')", (OTHER,))
+    con.execute("INSERT INTO GamePieces VALUES ('gog_1', 1, ?, ?, 1)",
+                (OTHER, json.dumps({"title": "Their Witcher Rename"})))
+    con.execute("INSERT INTO GameTimes VALUES (?, 'steam_2', 5000)", (OTHER,))
+    con.execute("INSERT INTO UserReleaseTags VALUES (?, 'steam_2', 'TheirTag')", (OTHER,))
+    con.commit()
+    con.close()
+
+
+def test_only_the_signed_in_account(storage):
+    add_second_account(storage)
+    games = lib.load_games(storage, check_paths=False)
+    by_key = {g.release_key: g for g in games}
+    assert "steam_99" not in by_key
+    assert by_key["gog_1"].title == "Witcher"
+    assert by_key["steam_2"].minutes_played == 0
+    assert "TheirTag" not in by_key["steam_2"].tags
+    assert keys(games) == ["epic_3", "gog_1", "psn_4", "steam_2", "xboxone_7"]
+
+
+def test_switched_account_reads_the_other_library(storage):
+    add_second_account(storage, me_last=False)
+    by_key = {g.release_key: g for g in lib.load_games(storage, check_paths=False)}
+    assert set(by_key) == {"steam_99", "gog_1"}
+    assert by_key["gog_1"].title == "Their Witcher Rename"  # their edit beats the shared title
+
+
 def test_missing_tables_fail_soft(tmp_path):
     con = sqlite3.connect(tmp_path / lib.DB_NAME)
     con.execute("CREATE TABLE LibraryReleases (id INTEGER PRIMARY KEY, userId INTEGER, releaseKey TEXT)")
