@@ -1,0 +1,8 @@
+.venv/
+build/
+dist/
+__pycache__/
+*.pyc
+.pytest_cache/
+# local review hand-offs (agy runs, machine-specific)
+handoffs/
