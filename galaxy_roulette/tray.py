@@ -9,6 +9,7 @@ import ctypes
 import logging
 import os
 import sys
+import time
 import winreg
 from ctypes import wintypes as wt
 
@@ -26,30 +27,66 @@ RUN_VALUE = "Galaxy Roulette"
 MUTEX = "GalaxyRoulette.SingleInstance"
 IPC_TITLE = "GalaxyRoulette.IPC"          # the running copy's hidden message window
 IPC_MESSAGE = "GalaxyRoulette.ShowPopup"
+IPC_QUIT_MESSAGE = "GalaxyRoulette.Quit"
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 user32.FindWindowW.argtypes = [wt.LPCWSTR, wt.LPCWSTR]
 user32.FindWindowW.restype = wt.HWND
 user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+user32.PostMessageW.restype = wt.BOOL
 user32.RegisterWindowMessageW.argtypes = [wt.LPCWSTR]
 user32.RegisterWindowMessageW.restype = wt.UINT
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
+kernel32.CreateMutexW.restype = ctypes.c_void_p
+kernel32.OpenMutexW.argtypes = [wt.DWORD, wt.BOOL, wt.LPCWSTR]
+kernel32.OpenMutexW.restype = ctypes.c_void_p
+kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+kernel32.CloseHandle.restype = wt.BOOL
+SYNCHRONIZE = 0x00100000
 
 
 # ---------- single instance ----------
 
 def already_running() -> bool:
     """True if another copy holds the named mutex. The handle is kept for the process lifetime."""
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
-    kernel32.CreateMutexW.restype = ctypes.c_void_p
     already_running.handle = kernel32.CreateMutexW(None, False, MUTEX)
-    return ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
+    err = ctypes.get_last_error()
+    return err in (183, 5)  # ERROR_ALREADY_EXISTS or ERROR_ACCESS_DENIED
+
+
+def _post_ipc(message_name: str) -> bool:
+    hwnd = user32.FindWindowW(None, IPC_TITLE)
+    if not hwnd:
+        return False
+    msg = user32.RegisterWindowMessageW(message_name)
+    return bool(msg and user32.PostMessageW(hwnd, msg, 0, 0))
 
 
 def notify_running() -> bool:
     """Ask the running copy to show its popup."""
-    hwnd = user32.FindWindowW(None, IPC_TITLE)
-    return bool(hwnd and user32.PostMessageW(hwnd, user32.RegisterWindowMessageW(IPC_MESSAGE), 0, 0))
+    return _post_ipc(IPC_MESSAGE)
+
+
+def _mutex_exists() -> bool:
+    h = kernel32.OpenMutexW(SYNCHRONIZE, False, MUTEX)
+    if h:
+        kernel32.CloseHandle(h)
+        return True
+    return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED => held by elevated instance
+
+
+def request_quit(timeout_s: float = 5.0) -> bool:
+    """Ask a running copy (active or dormant) to quit cleanly, and wait until it exits."""
+    sent = _post_ipc(IPC_QUIT_MESSAGE)
+    if not sent and not _mutex_exists():
+        return True
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while time.monotonic() < deadline:
+        if not _mutex_exists() and not user32.FindWindowW(None, IPC_TITLE):
+            return True
+        time.sleep(0.05)
+    return not _mutex_exists()
 
 
 # ---------- start with Windows ----------
@@ -73,7 +110,7 @@ def starts_with_windows() -> str | None:
 
 
 def set_starts_with_windows(enabled: bool) -> None:
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
         if enabled:
             winreg.SetValueEx(k, RUN_VALUE, 0, winreg.REG_SZ, launch_command())
         else:

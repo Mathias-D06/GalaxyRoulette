@@ -1,5 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
-# PyInstaller spec for dist\GalaxyRoulette.exe (one file, no console). packaging\build.ps1 runs it.
+# PyInstaller spec for dist\GalaxyRoulette\ (folder bundle, no console).
+# packaging\build.ps1 runs this and packages the result with Inno Setup (GalaxyRoulette.iss).
 import os
 
 ROOT = os.path.dirname(SPECPATH)  # noqa: F821 (PyInstaller defines it)
@@ -34,16 +35,13 @@ pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name="GalaxyRoulette",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    upx_exclude=[],
-    runtime_tmpdir=None,
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -52,4 +50,14 @@ exe = EXE(
     entitlements_file=None,
     version=os.path.join(ROOT, "packaging", "version_info.txt"),
     icon=[os.path.join(ROOT, "assets", "icon.ico")],
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name="GalaxyRoulette",
 )

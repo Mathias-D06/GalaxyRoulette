@@ -13,9 +13,13 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import io
+import ipaddress
 import logging
 import os
 import random
+import socket
+import threading
+import urllib.parse
 import urllib.request
 from collections import deque
 from ctypes import wintypes as wt
@@ -45,10 +49,105 @@ TILE_GAP = 12
 CAROUSEL_LEN = 12                 # covers in one spin, the pick last
 SPIN_MS = 1500
 COVER_CACHE = APP_DIR / "covers"
+MAX_IMAGE_BYTES = 10 * 1024 * 1024     # 10 MiB hard cap on cover/art files and downloads
+MAX_IMAGE_PIXELS = 20_000_000          # guard Pillow against decompression bombs
+MAX_CACHE_FILES = 500
+MAX_CACHE_BYTES = 100 * 1024 * 1024    # 100 MiB total cover cache cap
+MAX_REDIRECTS = 5
 WM_MOUSEACTIVATE, MA_ACTIVATE, MA_NOACTIVATE = 0x21, 1, 3
 
 user32 = ctypes.WinDLL("user32")
 user32.SystemParametersInfoW.argtypes = [wt.UINT, wt.UINT, ctypes.c_void_p, wt.UINT]
+user32.SystemParametersInfoW.restype = wt.BOOL
+_cache_prune_lock = threading.Lock()
+
+
+def validate_image_url(url: str) -> str:
+    """Allow only https:// URLs on port 443 resolving exclusively to globally routable IPs."""
+    if not isinstance(url, str) or not url or len(url) > 2048:
+        raise ValueError("invalid image URL")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() != "https":
+        raise ValueError(f"disallowed image URL scheme: {parsed.scheme!r}")
+    if parsed.username or parsed.password:
+        raise ValueError("credentials not allowed in image URL")
+    host = parsed.hostname
+    if not host:
+        raise ValueError("missing host in image URL")
+    port = parsed.port
+    if port not in (None, 443):
+        raise ValueError(f"disallowed port in image URL: {port}")
+    try:
+        infos = socket.getaddrinfo(host, port or 443, type=socket.SOCK_STREAM)
+    except OSError as e:
+        raise ValueError(f"couldn't resolve image host {host!r}: {e}") from e
+    if not infos:
+        raise ValueError(f"no addresses for image host {host!r}")
+    for _family, _kind, _proto, _canon, sockaddr in infos:
+        ip = ipaddress.ip_address(sockaddr[0])
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if not ip.is_global:
+            raise ValueError(f"disallowed non-public image host IP: {ip}")
+    return url
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    max_redirections = MAX_REDIRECTS
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        validate_image_url(target)
+        return super().redirect_request(req, fp, code, msg, headers, target)
+
+
+def _safe_opener() -> urllib.request.OpenerDirector:
+    """HTTPS-only opener (no file://, ftp://, http:// or data: handlers)."""
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.ProxyHandler(),
+        urllib.request.HTTPSHandler(),
+        _SafeRedirectHandler(),
+        urllib.request.HTTPErrorProcessor(),
+        urllib.request.HTTPDefaultErrorHandler(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+def _prune_cover_cache() -> None:
+    """Keep %LOCALAPPDATA%\\GalaxyRoulette\\covers bounded in count and size."""
+    if not _cache_prune_lock.acquire(blocking=False):
+        return
+    try:
+        if not COVER_CACHE.is_dir():
+            return
+        entries: list[tuple[float, int, Path]] = []
+        total = 0
+        for p in COVER_CACHE.iterdir():
+            if not p.is_file() or p.suffix == ".part":
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            entries.append((st.st_mtime, st.st_size, p))
+            total += st.st_size
+        if len(entries) <= MAX_CACHE_FILES and total <= MAX_CACHE_BYTES:
+            return
+        entries.sort()  # oldest first
+        count = len(entries)
+        for _mtime, size, path in entries:
+            if count <= MAX_CACHE_FILES and total <= MAX_CACHE_BYTES:
+                break
+            try:
+                path.unlink(missing_ok=True)
+                total -= size
+                count -= 1
+            except OSError:
+                pass
+    finally:
+        _cache_prune_lock.release()
 
 
 def animations_enabled() -> bool:
@@ -80,9 +179,13 @@ class _ImageJob(QRunnable):
             raw = self._bytes()
             if raw:
                 try:
-                    pil = Image.open(io.BytesIO(raw)).convert("RGBA")
+                    with Image.open(io.BytesIO(raw)) as opened:
+                        if opened.width * opened.height > MAX_IMAGE_PIXELS:
+                            raise ValueError(f"image too large: {opened.width}x{opened.height}")
+                        pil = opened.convert("RGBA")
                 except Exception:
-                    self._cache_path().unlink(missing_ok=True)  # a bad download: fetch again next time
+                    if self.url:
+                        self._cache_path().unlink(missing_ok=True)  # a bad download: fetch again next time
                     raise
                 if self.blur:
                     pil.thumbnail((480, 480))
@@ -102,23 +205,33 @@ class _ImageJob(QRunnable):
 
     def _bytes(self) -> bytes:
         if self.file is not None and self.file.is_file():
+            if self.file.stat().st_size > MAX_IMAGE_BYTES:
+                raise ValueError("cached image exceeds size limit")
             return self.file.read_bytes()  # Galaxy's own cache: read only
         if not self.url:
             return b""
         cache = self._cache_path()
-        if cache.exists():
+        if cache.is_file() and cache.stat().st_size <= MAX_IMAGE_BYTES:
             return cache.read_bytes()
-        req = urllib.request.Request(self.url, headers={"User-Agent": "GalaxyRoulette/2.0"})
-        with urllib.request.urlopen(req, timeout=8) as r:
-            raw = r.read()
+        url = validate_image_url(self.url)
+        req = urllib.request.Request(url, headers={"User-Agent": "GalaxyRoulette/2.3"})
+        with _safe_opener().open(req, timeout=8) as r:
+            raw = r.read(MAX_IMAGE_BYTES + 1)
+        if len(raw) > MAX_IMAGE_BYTES:
+            raise ValueError("downloaded image exceeds size limit")
         COVER_CACHE.mkdir(parents=True, exist_ok=True)
         tmp = cache.with_name(f"{cache.name}.{id(self)}.part")  # cover and art may share a URL
-        tmp.write_bytes(raw)
-        os.replace(tmp, cache)
+        try:
+            tmp.write_bytes(raw)
+            os.replace(tmp, cache)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        _prune_cover_cache()
         return raw
 
     def _cache_path(self) -> Path:
-        return COVER_CACHE / (hashlib.sha1((self.url or "").encode()).hexdigest() + ".img")
+        return COVER_CACHE / (hashlib.sha256((self.url or "").encode()).hexdigest() + ".img")
 
 
 class Images(QObject):
@@ -225,7 +338,14 @@ class Docked(QWidget):
         w, h, s = (round(v * scale) for v in (self.width(), self.height(), SHADOW))
         x = right - round(TOKENS["gutter_x"] * scale) - w + s
         y = bottom - round(TOKENS["gutter_y"] * scale) - h + s + round(slide * scale)
-        gw.move(self.hwnd, max(left - s, x), max(top - s, y))
+        x = max(left - s, x)
+        y = max(top - s, y)
+        work = gw.monitor_work_rect(galaxy)
+        if work is not None:
+            wl, wt_, wr, wb = work
+            x = max(wl - s, min(x, wr - w + s))
+            y = max(wt_ - s, min(y, wb - h + s + round(slide * scale)))
+        gw.move(self.hwnd, x, y)
 
     def showEvent(self, e):
         super().showEvent(e)
@@ -233,6 +353,8 @@ class Docked(QWidget):
         QTimer.singleShot(0, self, self._reapply_owner)
 
     def nativeEvent(self, kind, message):
+        if kind != b"windows_generic_MSG" or not message:
+            return False, 0
         msg = wt.MSG.from_address(int(message))
         if msg.message == WM_MOUSEACTIVATE:
             if not self.activates:
@@ -642,6 +764,8 @@ class Popup(Docked):
         self._touch()
         if self.state == "idle":
             self._set_state("idle")
+        elif self.state in ("counting", "held"):
+            self.again_btn.setEnabled(bool(self.pool()))
 
     def _skip_toggled(self, on: bool) -> None:
         self.skip_recent = on
@@ -691,8 +815,10 @@ class Popup(Docked):
         if not games or self.state in ("shuffling", "launched"):
             return
         self.tick.stop()
-        fresh = [g for g in games if g.release_key not in self.recent] or games
-        self.target = random.choice(fresh)
+        fresh = [g for g in games if g.release_key not in self.recent]
+        if not fresh and self.current is not None and len(games) > 1:
+            fresh = [g for g in games if g.release_key != self.current.release_key]
+        self.target = random.choice(fresh or games)
         self.recent.append(self.target.release_key)
         self.images.art(self.target)  # start loading the background while it spins
         strip = [g for g in self.next_strip if g.release_key != self.target.release_key]
@@ -771,6 +897,9 @@ class Popup(Docked):
         self.tick.start()
 
     def _countdown_step(self, first: bool = False) -> None:
+        if self.current is None:
+            self.tick.stop()
+            return
         if not first:
             self.remaining_ms -= self.tick.interval()
         self.line.set_value(max(0, self.remaining_ms) / (COUNTDOWN_S * 1000))

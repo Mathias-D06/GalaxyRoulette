@@ -8,6 +8,7 @@ Galaxy's install folder rather than bundled; without it the app falls back to Se
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 
 from PySide6.QtGui import QColor, QFontDatabase
@@ -90,10 +91,16 @@ def load_fonts(galaxy_exe: Path | None) -> str:
     return str(TOKENS["font_fallback"])
 
 
+_SAFE_FONT_RE = re.compile(r"^[A-Za-z0-9 _.-]+$")
+
+
 def qss(family: str) -> str:
     t = TOKENS
+    safe_family = family.strip() if isinstance(family, str) else ""
+    if not safe_family or not _SAFE_FONT_RE.match(safe_family):
+        safe_family = str(t["font_fallback"])
     return f"""
-* {{ font-family: "{family}"; font-size: {t['size_body']}px; color: {t['text_active']}; }}
+* {{ font-family: "{safe_family}"; font-size: {t['size_body']}px; color: {t['text_active']}; }}
 QLabel {{ background: transparent; }}
 QLabel#heading {{ font-size: 16px; font-weight: 700; }}
 QLabel#title {{ font-size: {t['size_title']}px; font-weight: {t['weight_title']}; }}

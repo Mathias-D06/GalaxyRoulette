@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import gc
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import subprocess
 import sys
@@ -24,11 +25,12 @@ from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QWidget
 from . import APP_DIR, __version__, galaxy_window as gw, launcher, theme
 from .library import INSTALLED, LibraryError, load_games
 from .popup import DiceButton, Images, Popup, animations_enabled
-from .tray import (IPC_MESSAGE, IPC_TITLE, Tray, already_running, notify_running,
+from .tray import (IPC_MESSAGE, IPC_QUIT_MESSAGE, IPC_TITLE, Tray, already_running, notify_running,
                    refresh_startup_path, set_starts_with_windows)
 
 log = logging.getLogger(__name__)
 
+WM_CLOSE = 0x0010
 WM_HOTKEY = 0x0312
 MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT = 0x2, 0x4, 0x4000
 HOTKEY_ID, HOTKEY_VK, HOTKEY_TEXT = 1, ord("R"), "Ctrl+Shift+R"
@@ -37,17 +39,21 @@ QUIT_GRACE_MS = 30_000  # Galaxy restarting itself (an update) mustn't take us d
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 user32.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, wt.UINT, wt.UINT]
+user32.RegisterHotKey.restype = wt.BOOL
 user32.UnregisterHotKey.argtypes = [wt.HWND, ctypes.c_int]
+user32.UnregisterHotKey.restype = wt.BOOL
 user32.ShowWindowAsync.argtypes = [wt.HWND, ctypes.c_int]
+user32.ShowWindowAsync.restype = wt.BOOL
 user32.RegisterWindowMessageW.argtypes = [wt.LPCWSTR]
 user32.RegisterWindowMessageW.restype = wt.UINT
 
 
 class IpcWindow(QObject):
-    """A hidden native window: a second launch posts IPC_MESSAGE to it (found by its title), and
-    the Ctrl+Shift+R hotkey is registered on it."""
+    """A hidden native window: a second launch posts IPC_MESSAGE to it (found by its title),
+    --quit / installers post IPC_QUIT_MESSAGE (or WM_CLOSE), and Ctrl+Shift+R is registered on it."""
 
     show_requested = Signal()
+    quit_requested = Signal()
     hotkey = Signal()
 
     class _Filter(QAbstractNativeEventFilter):
@@ -56,10 +62,15 @@ class IpcWindow(QObject):
             self.owner = owner
 
         def nativeEventFilter(self, kind, message):
+            if kind != b"windows_generic_MSG" or not message:
+                return False, 0
             msg = wt.MSG.from_address(int(message))
             if msg.hWnd == self.owner.hwnd:
-                if msg.message == self.owner.message:
+                if self.owner.message and msg.message == self.owner.message:
                     self.owner.show_requested.emit()
+                    return True, 0
+                if (self.owner.quit_message and msg.message == self.owner.quit_message) or msg.message == WM_CLOSE:
+                    self.owner.quit_requested.emit()
                     return True, 0
                 if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
                     self.owner.hotkey.emit()
@@ -72,6 +83,7 @@ class IpcWindow(QObject):
         self.window.setWindowTitle(IPC_TITLE)
         self.hwnd = int(self.window.winId())  # created, never shown
         self.message = user32.RegisterWindowMessageW(IPC_MESSAGE)
+        self.quit_message = user32.RegisterWindowMessageW(IPC_QUIT_MESSAGE)
         self.registered = False
         self._filter = IpcWindow._Filter(self)  # keep a reference: Qt doesn't own it
         QApplication.instance().installNativeEventFilter(self._filter)
@@ -444,7 +456,9 @@ class Companion(QObject):
 
 def run(argv: list[str]) -> int:
     APP_DIR.mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(filename=APP_DIR / "roulette.log", level=logging.INFO,
+    log_path = APP_DIR / "roulette.log"
+    handler = RotatingFileHandler(log_path, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+    logging.basicConfig(handlers=[handler], level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if already_running():
         log.info("already running: asking that copy to show its popup")
@@ -498,11 +512,19 @@ def run(argv: list[str]) -> int:
             tray.sync_startup()
             tray.show()
 
+    def open_log_file() -> None:
+        try:
+            os.startfile(log_path)  # type: ignore[attr-defined]
+        except OSError as e:
+            log.exception("couldn't open roulette.log")
+            companion.notify(f"Couldn't open roulette.log: {e}")
+
     tray.spin_requested.connect(lambda: companion.spin_now(spin=True))
     tray.popup_on_open_toggled.connect(companion.set_popup_on_open)
     tray.dice_toggled.connect(companion.set_show_dice)
-    tray.open_log.connect(lambda: os.startfile(APP_DIR / "roulette.log"))  # type: ignore[attr-defined]
+    tray.open_log.connect(open_log_file)
     tray.quit_requested.connect(quit_app)
+    companion.ipc.quit_requested.connect(quit_app)
     companion.dormant_changed.connect(on_dormant)
     try:
         refresh_startup_path()

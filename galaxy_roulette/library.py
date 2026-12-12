@@ -15,6 +15,7 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -27,16 +28,18 @@ DB_NAME = "galaxy-2.0.db"
 
 # Platforms whose games can't run on a PC, so whole-library mode leaves them out.
 CONSOLE_PLATFORMS = {
-    "psn", "nswitch", "nwiiu", "nwii", "ncube", "ngameboy", "n64", "nes", "snes", "segag",
-    "sega32", "segacd", "saturn", "dc", "psx", "ps2", "3do", "jaguar", "sms", "gg", "pce",
-    "neo", "atari", "amiga", "c64", "zx", "vision", "xboxog", "test",
+    "psn", "psx", "ps2", "ps3", "ps4", "ps5", "psp", "psvita",
+    "nswitch", "nwiiu", "nwii", "ncube", "ngameboy", "nds", "3ds", "n64", "nes", "snes",
+    "segag", "sega32", "segacd", "saturn", "dc", "3do", "jaguar", "sms", "gg", "pce",
+    "neo", "atari", "amiga", "c64", "zx", "vision", "xboxog", "xbox360", "test",
 }
 
 PLATFORM_NAMES = {
     "gog": "GOG", "steam": "Steam", "epic": "Epic Games", "xboxone": "Xbox", "uplay": "Ubisoft",
-    "origin": "EA", "battlenet": "Battle.net", "generic": "Added manually", "amazon": "Amazon",
-    "itch": "itch.io", "humble": "Humble", "rockstar": "Rockstar", "bethesda": "Bethesda",
-    "paradox": "Paradox", "riot": "Riot", "psn": "PlayStation",
+    "ubisoft": "Ubisoft", "origin": "EA", "ea": "EA", "battlenet": "Battle.net",
+    "generic": "Added manually", "amazon": "Amazon", "itch": "itch.io", "humble": "Humble",
+    "rockstar": "Rockstar", "bethesda": "Bethesda", "paradox": "Paradox", "riot": "Riot",
+    "psn": "PlayStation", "microsoft": "Microsoft Store", "msstore": "Microsoft Store",
 }
 
 
@@ -115,12 +118,29 @@ def _copy_db(storage: Path) -> Path:
 def galaxy_storage() -> Path:
     """Where this PC's Galaxy keeps its database: config.json's storagePath, else the default."""
     try:
-        path = json.loads((GALAXY_DATA / "config.json").read_text(encoding="utf-8")).get("storagePath")
-        if path and (Path(path) / DB_NAME).exists():
-            return Path(path)
+        raw = json.loads((GALAXY_DATA / "config.json").read_text(encoding="utf-8-sig"))
+        path = raw.get("storagePath") if isinstance(raw, dict) else None
+        if isinstance(path, str) and path and not path.startswith("\\\\"):
+            candidate = Path(path)
+            if candidate.is_dir() and (candidate / DB_NAME).is_file():
+                return candidate
     except (OSError, ValueError, AttributeError):
         pass
     return DEFAULT_STORAGE
+
+
+def _safe_webcache_path(webcache: Path, webcache_root: Path, *parts: str) -> Path | None:
+    """Join untrusted DB path parts under webcache, rejecting traversal or absolute segments."""
+    for part in parts:
+        if not part or part in (".", "..") or "/" in part or "\\" in part or ":" in part or "\x00" in part:
+            return None
+    candidate = webcache.joinpath(*parts)
+    try:
+        if not candidate.resolve().is_relative_to(webcache_root):
+            return None
+    except (OSError, ValueError):
+        return None
+    return candidate
 
 
 def current_user(con: sqlite3.Connection) -> int | None:
@@ -133,7 +153,10 @@ def current_user(con: sqlite3.Connection) -> int | None:
                 "SELECT id FROM Users"):
         rows = _rows(con, sql)
         if len(rows) == 1 and rows[0][0] is not None:
-            return int(rows[0][0])
+            try:
+                return int(rows[0][0])
+            except (TypeError, ValueError):
+                continue
     return None
 
 
@@ -182,12 +205,28 @@ def _installed_keys(con: sqlite3.Connection, check_paths: bool, user: int | None
 def load_games(storage: Path | None = None, check_paths: bool = True) -> list[Game]:
     """Every visible, non-DLC game in the signed-in user's Galaxy library."""
     storage = storage or galaxy_storage()
+    last_err: Exception | None = None
+    for attempt in range(2):
+        try:
+            return _load_games_once(storage, check_paths)
+        except sqlite3.DatabaseError as e:
+            last_err = e
+            if attempt == 0:  # Galaxy may have checkpointed its WAL mid-copy; retry once
+                time.sleep(0.15)
+    raise LibraryError(f"Couldn't read GOG Galaxy's database: {last_err}")
+
+
+def _load_games_once(storage: Path, check_paths: bool) -> list[Game]:
     db = _copy_db(storage)
     try:
         con = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)  # as_uri: %-encodes the path
         try:
             me = {"user": current_user(con)}
-            library = {k for (k,) in _rows(con, f"SELECT releaseKey FROM LibraryReleases WHERE {MINE}", me)}
+            try:
+                library = {k for (k,) in con.execute(
+                    f"SELECT releaseKey FROM LibraryReleases WHERE {MINE}", me).fetchall()}
+            except sqlite3.OperationalError:
+                library = set()
             if not library:
                 raise LibraryError(
                     "Your GOG Galaxy library is empty on this PC.\n"
@@ -202,7 +241,11 @@ def load_games(storage: Path | None = None, check_paths: bool = True) -> list[Ga
             images = _pieces(con, "originalImages", me["user"])
             minutes: dict[str, int] = {}
             for key, m in _rows(con, f"SELECT releaseKey, minutesInGame FROM GameTimes WHERE {MINE}", me):
-                minutes[key] = max(minutes.get(key, 0), m or 0)
+                try:
+                    mins = max(0, int(m or 0))
+                except (TypeError, ValueError):
+                    mins = 0
+                minutes[key] = max(minutes.get(key, 0), mins)
             last_played: dict[str, datetime] = {}
             for key, when in _rows(con, "SELECT gameReleaseKey, lastPlayedDate FROM LastPlayedDates "
                                         f"WHERE {MINE}", me):
@@ -221,6 +264,7 @@ def load_games(storage: Path | None = None, check_paths: bool = True) -> list[Ga
             # Galaxy's own image cache: webcache\<userId>\<platform>\<id>\<file>. Read-only.
             cached: dict[tuple[str, str], Path] = {}
             webcache = storage.parent / "webcache"
+            webcache_root = webcache.resolve()
             for key, user, kind, name in _rows(con, """
                     SELECT w.releaseKey, w.userId, t.type, r.filename FROM WebCache w
                     JOIN WebCacheResources r ON r.webCacheId = w.id
@@ -228,7 +272,9 @@ def load_games(storage: Path | None = None, check_paths: bool = True) -> list[Ga
                     WHERE (:user IS NULL OR w.userId = :user)""", me):
                 platform, _, ident = str(key).partition("_")
                 if ident and name:
-                    cached[(key, kind)] = webcache / str(user) / platform / ident / name
+                    safe = _safe_webcache_path(webcache, webcache_root, str(user), platform, ident, str(name))
+                    if safe is not None:
+                        cached[(key, kind)] = safe
         finally:
             con.close()
     finally:
@@ -236,25 +282,36 @@ def load_games(storage: Path | None = None, check_paths: bool = True) -> list[Ga
 
     games: list[Game] = []
     for key in library - hidden - dlc:
+        if not isinstance(key, str) or not key:
+            continue
         title = (titles.get(key) or {}).get("title") or (original_titles.get(key) or {}).get("title")
-        if not title:
+        if not isinstance(title, str) or not title.strip():
             continue  # Galaxy hasn't fetched details for it yet
         if "roulette" in title.lower() and key.startswith("generic_"):
             continue  # this app, if it's been added to Galaxy as a custom game
         img = images.get(key) or {}
         ach = achievements.get(key) or {}
         total, unlocked = ach.get("all"), ach.get("unlocked")
+        ach_pair: tuple[int, int] | None = None
+        if isinstance(total, int) and not isinstance(total, bool) and total > 0:
+            try:
+                u = int(unlocked) if unlocked is not None and not isinstance(unlocked, bool) else 0
+            except (TypeError, ValueError):
+                u = 0
+            ach_pair = (max(0, min(u, total)), total)
+        cover_url = img.get("verticalCover")
+        background_url = img.get("background")
         games.append(Game(
             release_key=key,
             title=title.strip(),
             installed=key in installed,
             minutes_played=minutes.get(key, 0),
-            cover_url=img.get("verticalCover") or None,
-            background_url=img.get("background") or None,
+            cover_url=cover_url if isinstance(cover_url, str) and cover_url else None,
+            background_url=background_url if isinstance(background_url, str) and background_url else None,
             cover_file=cached.get((key, "verticalCover")),
             background_file=cached.get((key, "background")),
             last_played=last_played.get(key),
-            achievements=(int(unlocked or 0), int(total)) if isinstance(total, int) and total > 0 else None,
+            achievements=ach_pair,
             tags=tuple(sorted(tags.get(key, ()), key=str.lower)),
         ))
     games.sort(key=lambda g: g.title.lower())

@@ -1,6 +1,6 @@
 # Galaxy Roulette
 
-**Version 2.2.0** · Windows 10/11 · needs GOG Galaxy 2.0
+**Version 2.3.0** · Windows 10/11 · needs GOG Galaxy 2.0
 
 Can't decide what to play? Galaxy Roulette sits in the tray and docks a small panel inside
 GOG Galaxy's window whenever you open Galaxy. Press **Spin**, watch the covers slow down onto a
@@ -10,21 +10,28 @@ It's a separate app. It never changes Galaxy (see [What it doesn't do](#what-it-
 
 ## Install
 
-1. Put `GalaxyRoulette.exe` in `%LOCALAPPDATA%\Programs\GalaxyRoulette\` (create the folder).
-   The same exe works on every PC: each one reads its own Galaxy library, for the GOG account
-   signed into Galaxy there. If several accounts have signed into Galaxy on one PC, it reads the
-   one that used Galaxy last. It also follows Galaxy's own `config.json` if the database was
-   moved from `C:\ProgramData\GOG.com\Galaxy\storage`.
-2. Run it. The exe isn't signed, so SmartScreen may warn: choose **More info → Run anyway**.
-3. Find the purple dice icon in the tray. Windows 11 puts new icons in the hidden overflow (the
+1. Download and run **`GalaxyRoulette-Setup-2.3.0.exe`** from the GitHub Releases page.
+   The installer isn't signed, so SmartScreen may warn: choose **More info → Run anyway**.
+2. Follow the setup wizard. It installs per-user (no admin prompt) into
+   `%LOCALAPPDATA%\Programs\GalaxyRoulette\` (creating the folder and installing all files
+   automatically), adds a Start Menu shortcut, and registers an uninstaller in Windows
+   **Installed apps**.
+   The same installer works on every PC: each one reads its own Galaxy library, for the GOG
+   account signed into Galaxy there. If several accounts have signed into Galaxy on one PC, it
+   reads the one that used Galaxy last. It also follows Galaxy's own `config.json` if the
+   database was moved from `C:\ProgramData\GOG.com\Galaxy\storage`.
+3. **Starts with Windows by default.** The installer ticks **Start Galaxy Roulette with Windows**
+   for you (adding a `Galaxy Roulette` entry to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
+   Untick it during setup — or later from the tray menu — and it stays off.
+4. Find the purple dice icon in the tray. Windows 11 puts new icons in the hidden overflow (the
    **^** arrow); drag it onto the taskbar to keep it visible.
-4. **It starts with Windows from now on.** The first run adds a `Galaxy Roulette` entry to your
-   user's Run key (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`) pointing at wherever
-   the exe is. If you move the exe later, the entry follows it the next time the app starts. Don't
-   want that? Right-click the tray icon and untick **Start with Windows**; it stays off.
 
-To upgrade: **Quit** from the tray menu, replace the exe, run it again. If there's no tray icon
-(it's dormant because Galaxy is closed), run the exe once to bring the icon back, then Quit.
+**To upgrade:** just run the new installer. It cleanly stops any running (or dormant) copy of
+Galaxy Roulette, replaces the files in place, and keeps your settings.
+
+**To uninstall:** remove **Galaxy Roulette** from Windows **Settings → Apps → Installed apps**.
+The uninstaller stops any running copy, removes the installed files and startup entry, and asks
+whether you also want to clear your settings, logs, and cached covers.
 
 ## How it behaves
 
@@ -100,14 +107,15 @@ if you want it stopped completely until the next Windows start or a manual launc
 
 ## Build
 
-Needs Python 3.12 (`py -3.12`). From the project folder:
+Needs Python 3.12 (`py -3.12`) and [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup`). From the project folder:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\build.ps1
 ```
 
 The first run creates `.venv` and installs PySide6, Pillow, PyInstaller, pyflakes and pytest.
-Then it builds `dist\GalaxyRoulette.exe` and runs its self-test, which checks:
+Then it builds `dist\GalaxyRoulette\`, runs its self-test, and compiles the release installer
+`dist\GalaxyRoulette-Setup-2.3.0.exe`. The self-test checks:
 
 - the library reads, and a query for every "Spin from" filter runs
 - Pillow can decode covers
@@ -116,9 +124,10 @@ Then it builds `dist\GalaxyRoulette.exe` and runs its self-test, which checks:
   failure)
 - the theme tokens and font load
 
-It ends with `selftest: PASS`.
+It ends with `selftest: PASS` and prints the installer size and path.
 
-- Run from source: `.venv\Scripts\python run.py`. Add `--selftest` for the checks only.
+- Run from source: `.venv\Scripts\python run.py`. Add `--selftest` for the checks only, or `--quit`
+  to cleanly stop a running or dormant copy.
 - Tests: `.venv\Scripts\python -m pytest tests` (a synthetic database with Galaxy's table
   layout).
 - Lint: `.venv\Scripts\python -m pyflakes galaxy_roulette tests run.py`.

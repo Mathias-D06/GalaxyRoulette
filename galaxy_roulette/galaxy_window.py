@@ -176,6 +176,18 @@ def dpi(hwnd) -> int:
     return user32.GetDpiForWindow(hwnd) or 96
 
 
+def monitor_work_rect(hwnd) -> tuple[int, int, int, int] | None:
+    """Work area (left, top, right, bottom) of the monitor nearest to hwnd, or None."""
+    mon = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+    if not mon:
+        return None
+    info = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+    if not user32.GetMonitorInfoW(mon, ctypes.byref(info)):
+        return None
+    w = info.rcWork
+    return w.left, w.top, w.right, w.bottom
+
+
 class MONITORINFO(ctypes.Structure):
     _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT), ("rcWork", wt.RECT),
                 ("dwFlags", wt.DWORD)]
