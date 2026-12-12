@@ -140,3 +140,7 @@ The app writes only to `%LOCALAPPDATA%\GalaxyRoulette`: downloaded covers Galaxy
 - **Ctrl+Shift+R does nothing:** another app has registered it. The log says so.
 - **A Galaxy update breaks it:** GOG doesn't document the database or the window. The database
   queries are all in `library.py`, and window detection is in `galaxy_window.py`.
+
+## Licence
+
+MIT (see `LICENSE`). GOG and GOG GALAXY are trademarks of their owners; this project is not affiliated with or endorsed by GOG.
