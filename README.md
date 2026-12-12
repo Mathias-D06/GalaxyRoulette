@@ -1,6 +1,6 @@
 # Galaxy Roulette
 
-**Version 2.0.0** · Windows 10/11 · needs GOG Galaxy 2.0
+**Version 2.1.0** · Windows 10/11 · needs GOG Galaxy 2.0
 
 Can't decide what to play? Galaxy Roulette sits in the tray and docks a small panel inside
 GOG Galaxy's window whenever you open Galaxy. Press **Spin**, watch the covers slow down onto a
@@ -18,9 +18,10 @@ It's a separate app. It never changes Galaxy (see [What it doesn't do](#what-it-
 2. Run it. The exe isn't signed, so SmartScreen may warn: choose **More info → Run anyway**.
 3. Find the purple dice icon in the tray. Windows 11 puts new icons in the hidden overflow (the
    **^** arrow); drag it onto the taskbar to keep it visible.
-4. Right-click it and tick **Start with Windows**. This adds a `Galaxy Roulette` entry to your
-   user's Run key (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`) pointing at wherever the
-   exe is. If you move the exe later, the entry follows it the next time the app starts.
+4. **It starts with Windows from now on.** The first run adds a `Galaxy Roulette` entry to your
+   user's Run key (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`) pointing at wherever
+   the exe is. If you move the exe later, the entry follows it the next time the app starts. Don't
+   want that? Right-click the tray icon and untick **Start with Windows**; it stays off.
 
 To upgrade: **Quit** from the tray menu, replace the exe, run it again.
 
@@ -76,6 +77,10 @@ choices. It reloads the library each time the panel opens, because Galaxy may ha
 Show 🎲 button on Galaxy, Start with Windows, Open log, Quit. Launching the exe while it's already
 running shows the panel instead of starting a second copy. If Galaxy is closed, Spin now opens
 Galaxy and spins once its window appears.
+
+**When you quit Galaxy** (fully, not just to its tray icon), Galaxy Roulette quits too, about
+30 seconds later; the wait lets Galaxy restart itself for an update without taking the app down.
+It's back the next time Windows starts, or run the exe again.
 
 ## What it doesn't do
 

@@ -24,7 +24,7 @@ from . import APP_DIR, __version__, galaxy_window as gw, launcher, theme
 from .library import INSTALLED, LibraryError, load_games
 from .popup import DiceButton, Images, Popup, animations_enabled
 from .tray import (IPC_MESSAGE, IPC_TITLE, Tray, already_running, notify_running,
-                   refresh_startup_path)
+                   refresh_startup_path, set_starts_with_windows)
 
 log = logging.getLogger(__name__)
 
@@ -32,6 +32,7 @@ WM_HOTKEY = 0x0312
 MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT = 0x2, 0x4, 0x4000
 HOTKEY_ID, HOTKEY_VK, HOTKEY_TEXT = 1, ord("R"), "Ctrl+Shift+R"
 SLIDE_DIP = 12
+QUIT_GRACE_MS = 30_000  # Galaxy restarting itself (an update) mustn't take us down with it
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 user32.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, wt.UINT, wt.UINT]
@@ -93,6 +94,7 @@ class IpcWindow(QObject):
 
 class Companion(QObject):
     message = Signal(str)  # emitted from any thread; shown on the GUI thread
+    galaxy_quit = Signal()  # Galaxy was running and has now been closed for good
 
     def __init__(self, tray_notify):
         super().__init__()
@@ -110,6 +112,9 @@ class Companion(QObject):
         self.pending_spin = False  # Spin now while Galaxy was closed: spin once it opens
         self.pending_open = False  # waiting for a fullscreen app to leave the front
         self.wait_fullscreen = QTimer(self, interval=1000, timeout=self._retry_open)
+        self.seen_galaxy = False  # we only follow Galaxy out after it has been running
+        self.quit_timer = QTimer(self, singleShot=True, interval=QUIT_GRACE_MS,
+                                 timeout=self._galaxy_gone_for_good)
         self.fade = QVariantAnimation(self, startValue=0.0, endValue=1.0)
         self.fade.valueChanged.connect(self._fade_step)
         self.fade.finished.connect(self._fade_done)
@@ -151,6 +156,12 @@ class Companion(QObject):
         self.watcher.sync()  # Galaxy already open when we start: that counts as it opening
 
     def _galaxy_state(self, state: str) -> None:
+        if state == "gone":
+            if self.seen_galaxy:
+                self.quit_timer.start()
+        else:
+            self.seen_galaxy = True
+            self.quit_timer.stop()
         if state == "shown":
             for w in (self.popup, self.dice):
                 w.attach(self.watcher.hwnd)
@@ -324,7 +335,13 @@ class Companion(QObject):
         subprocess.Popen([str(exe)], cwd=str(exe.parent), close_fds=True,
                          creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
 
+    def _galaxy_gone_for_good(self) -> None:
+        if self.watcher.state == "gone":
+            log.info("Galaxy quit: quitting too")
+            self.galaxy_quit.emit()
+
     def stop(self) -> None:
+        self.quit_timer.stop()
         self.ipc.set_hotkey(False)
         self.watcher.stop()
         self.images.shutdown()
@@ -354,6 +371,14 @@ def run(argv: list[str]) -> int:
             tray.showMessage("Galaxy Roulette", text, QSystemTrayIcon.MessageIcon.Warning)
 
     companion = Companion(notify)
+    # Start with Windows is on by default: set once on the exe's first run, so unticking it sticks
+    if getattr(sys, "frozen", False) and not companion.setting("startup_default_applied", False):
+        try:
+            set_starts_with_windows(True)
+            companion.settings.setValue("startup_default_applied", True)
+            log.info("Start with Windows turned on (first run)")
+        except OSError:
+            log.exception("couldn't turn on Start with Windows")
     # the panel only: the tray menu and tooltips keep Windows' own (light or dark) look
     companion.popup.setStyleSheet(theme.qss(family))
     tray = Tray(companion.setting("popup_on_open", True), companion.setting("show_dice", True))
@@ -377,6 +402,7 @@ def run(argv: list[str]) -> int:
     tray.dice_toggled.connect(companion.set_show_dice)
     tray.open_log.connect(lambda: os.startfile(APP_DIR / "roulette.log"))  # type: ignore[attr-defined]
     tray.quit_requested.connect(quit_app)
+    companion.galaxy_quit.connect(quit_app)
     try:
         refresh_startup_path()
     except OSError:
